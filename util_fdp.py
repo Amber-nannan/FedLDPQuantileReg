@@ -2,33 +2,42 @@ import sys
 import time
 sys.path.append('..')
 from util import *
-from FedDPQuantile import FedDPQuantile
-from DPQuantile import DPQuantile
+from FedDPQuantileReg import FedDPQuantileReg
+from DPQuantileReg import DPQuantileReg
 import pickle
 import os
 from scipy.stats import norm
-from scipy.optimize import root_scalar
+from scipy.optimize import root
 import math
 
-def generate_lists(start, end, K):
-    list_start = [start] * K
-    list_avg = np.linspace(start, end, K).tolist()
-    list_end = [end] * K
-    return list_start, list_avg, list_end
+def objective(beta, Xs, ys, taus,smooth=10.0):
+    """Smoothed first-order condition for quantile regression."""
+    p = beta.shape[0]
+    K = len(Xs)
+    agg = np.zeros(p)
+    for X_k, y_k, tau_k in zip(Xs, ys, taus):
+        resid = y_k - X_k.dot(beta)           # shape (n_k,)
+        z = np.clip(smooth * resid, -50, 50)
+        indicator = 1.0 / (1.0 + np.exp(z))   # shape (n_k,)
+        scores = (tau_k - indicator)[:, None] * X_k  # (n_k, p)
+        agg += scores.mean(axis=0)  # average over observations of client k
+    agg = agg / K  # average over clients
+    return agg
 
-def objective(x, mu_list, taus):
-    """Global objective function: Calculate (1/K) * sum(Φ(x - μ_k)) - τ (σ=1)"""
-    return np.mean(norm.cdf(x - np.asarray(mu_list))) - np.mean(taus)
-
-def solve_quantile(mu_list, taus, xtol=1e-8):
-    """Solve equation: (1/K) * sum(Φ(x - μ_k)) = τ (σ=1, uniform weights)"""
-    # Determine search interval (covering 99.99994% probability range)
-    mu_min, mu_max = np.min(mu_list), np.max(mu_list)
-    bracket = (mu_min - 5, mu_max + 5)
-    # Call the external target function with bound parameters using lambda
-    result = root_scalar(lambda x: objective(x, mu_list, taus),
-                         method='bisect',bracket=bracket,xtol=xtol)
-    return result.root
+def solve_global_beta(data, taus, beta0=None, add_intercept=True):
+    # split Xs, ys
+    Xs = [data_k[:, :-1] for data_k in data]
+    ys = [data_k[:, -1] for data_k in data]
+    if add_intercept:
+        Xs = [np.hstack([np.ones((X_k.shape[0], 1)), X_k]) for X_k in Xs]
+    K = len(Xs)
+    p = Xs[0].shape[1]
+    if beta0 is None:
+        beta0 = np.zeros(p)
+    sol = root(lambda b: objective(b, Xs, ys, taus), beta0, method='hybr')
+    if not sol.success:
+        raise RuntimeError("root finding failed: " + sol.message)
+    return sol.x
 
 def _gen_power_seq(alpha, max_len):
     """Generate [⌈1^α⌉, ⌈2^α⌉, …, ⌈max_len^α⌉]"""
@@ -102,7 +111,7 @@ def load_pickle(file_path):
 
 
 def train(seed, dist_type, taus, client_rs, n_clients, T, E_typ='log', E_cons=1,
-          gene_process='homo', mode='federated', use_true_q_init=False, a=0.51, b=100,c=2,
+          gene_process='homo', mode='federated', use_true_beta_init=False, a=0.51, b=100,c=2,
           return_history=False,T_mode='rounds'):
     """
     Single federated experiment
@@ -128,7 +137,7 @@ def train(seed, dist_type, taus, client_rs, n_clients, T, E_typ='log', E_cons=1,
         for k in range(n_clients):
             data, _ = generate_data(dist_type, taus[k], ET, mu=mus[k])    # ET samples
             clients_data.append(data)
-        global_true_q = solve_quantile(mus, taus)
+        global_true_beta = solve_global_beta(clients_data, taus)
 
     elif gene_process == 'hete_d':
         # Three distribution types: normal, uniform, cauchy
@@ -148,52 +157,63 @@ def train(seed, dist_type, taus, client_rs, n_clients, T, E_typ='log', E_cons=1,
             data, _ = generate_data(dist_list[k], taus[k], ET, mu=mus[k])
             clients_data.append(data)
 
-        global_true_q = 0.0  # Can only accept median
+        # TODO：这里只能接受均值回归 ？
+        # global_true_beta = 0.0  # Can only accept median
+        global_true_beta = solve_global_beta(clients_data, taus)
     
     # Choose data processing mode
     if mode == 'global':
-        # Global training mode: merge data, n_clients=1
-        Q_avgs = []; Vars = []; History = {}
-        for i,data_i in enumerate(clients_data):
-            model = DPQuantile(tau=taus[i], r=client_rs[i], true_q=global_true_q,a=a, b=b,c=c,seed=seed)
-            model.fit(data_i)
-            Q_avgs.append(model.Q_avg)
-            Vars.append(model.get_variance())
-            History[i]=model.get_stats_history()
+        # 1) Merge and shuffle global data
+        data_global = np.vstack(clients_data)   # shape: (n_clients * ET, p+1)
+        rng_state = np.random.RandomState(seed)
+        rng_state.shuffle(data_global)
+
+        # 2) Determine per-round batch sizes (total samples seen in each federated round)
+        batch_sizes = [em * n_clients for em in Em_list]
+
+        # 3) Choose global tau / r
+        tau_global = np.mean(taus) if isinstance(taus, (list, np.ndarray)) else taus
+        r_global   = np.mean(client_rs) if isinstance(client_rs, (list, np.ndarray)) else client_rs
+        
+        # 4) Initialize model and fit 
+        model = DPQuantileReg(tau=tau_global, r=r_global, true_beta=global_true_beta,
+                              a=a, b=b, c=c, seed=seed,track_history=return_history)
+        model.fit_batch(data_global,batch_sizes)
+
         if return_history:
-            return global_true_q, History
+            return global_true_beta, {"global": model.get_stats_history()}
         else:
-            return global_true_q, np.mean(Q_avgs), np.mean(Vars), _
+            return global_true_beta, model.beta_avg, model.get_variance()
 
     elif mode == 'federated':
         # Federated training mode: keep client data separate
-        model = FedDPQuantile(n_clients=n_clients, client_rs=client_rs,
-                              taus=taus,
-                              true_q=global_true_q,use_true_q_init=use_true_q_init,a=a, b=b,c=c,seed=seed)
+        model = FedDPQuantileReg(n_clients=n_clients, client_rs=client_rs,taus=taus,
+                              true_beta=global_true_beta,use_true_beta_init=use_true_beta_init,
+                              a=a, b=b,c=c,seed=seed,track_history=return_history)
         model.fit(clients_data, Em_list)
 
     if return_history:
-        return global_true_q, model.get_stats_history()
+        return global_true_beta, model.get_stats_history()
     else:
-        return global_true_q, model.Q_avg, model.get_variance(), model.errors
+        return global_true_beta, model.beta_avg, model.get_variance()
 
 
 @ray.remote
 def train_remote(seed, dist_type, taus, client_rs, n_clients, T, E_typ,
-                 E_cons,gene_process,mode,use_true_q_init=False,a=0.51,
+                 E_cons,gene_process,mode,use_true_beta_init=False,a=0.51,
                  b=100,c=2,T_mode='rounds'):
     return train(seed, dist_type, taus, client_rs, n_clients, T, E_typ,
-                 E_cons,gene_process,mode,use_true_q_init=use_true_q_init,a=a, b=b,c=c,
+                 E_cons,gene_process,mode,use_true_beta_init=use_true_beta_init,a=a, b=b,c=c,
                 T_mode=T_mode)
 
 
 def run_federated_simulation(dist_type, taus, client_rs, n_clients, 
-                            T,E_typ, E_cons,gene_process, mode, n_sim,use_true_q_init=False, base_seed=2025,
+                            T,E_typ, E_cons,gene_process, mode, n_sim,use_true_beta_init=False, base_seed=2025,
                             a=0.51, b=100,c=2,T_mode='rounds'):
 
     futures = [train_remote.remote(base_seed + i,
             dist_type, taus, client_rs, n_clients, T,
-                                   E_typ, E_cons, gene_process, mode,use_true_q_init=use_true_q_init,
+                                   E_typ, E_cons, gene_process, mode,use_true_beta_init=use_true_beta_init,
                                    a=a, b=b, c=c, T_mode=T_mode) for i in range(n_sim)]
     results = ray.get(futures)
     return package_results(results)
@@ -201,19 +221,19 @@ def run_federated_simulation(dist_type, taus, client_rs, n_clients,
 
 @ray.remote
 def train_history_remote(seed, dist_type, taus, client_rs, n_clients, T, E_typ,
-                 E_cons, gene_process, mode, use_true_q_init=False, 
+                 E_cons, gene_process, mode, use_true_beta_init=False, 
                  a=0.51, b=100, c=2, return_history=True,T_mode='rounds'):
     return train(seed, dist_type, taus, client_rs, n_clients, T, E_typ,
-                 E_cons, gene_process, mode, use_true_q_init=use_true_q_init,
+                 E_cons, gene_process, mode, use_true_beta_init=use_true_beta_init,
                  a=a, b=b, c=c, return_history=return_history, T_mode=T_mode)
 
 def run_federated_trajectory(dist_type, taus, client_rs, n_clients, 
-                            T, E_typ, E_cons, gene_process, mode, use_true_q_init=False, base_seed=2025,
+                            T, E_typ, E_cons, gene_process, mode, use_true_beta_init=False, base_seed=2025,
                             a=0.51, b=100, c=2,T_mode='rounds'):
     """Run a single federated experiment with return_history=True to return the training history."""
 
     future = train_history_remote.remote(base_seed, dist_type, taus, client_rs, n_clients, T, E_typ,
-                E_cons, gene_process, mode, use_true_q_init=use_true_q_init,
+                E_cons, gene_process, mode, use_true_beta_init=use_true_beta_init,
                 a=a, b=b, c=c, return_history=True, T_mode=T_mode)
     result = ray.get(future)
     return result
